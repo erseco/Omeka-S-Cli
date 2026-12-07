@@ -152,8 +152,8 @@ class DeployCommand extends AbstractBlueprintCommand
                 $this->reExecRemaining($source, $root, $skipPhases, $this->mergeSkip($deferPhases, ['core']), $update, $selfContained, 'Core installed');
                 return;
             }
-        } elseif (!$dryRun && !$coreDeferred && !$isContinuation) {
-            // ── sync onto an existing instance (a continuation was already checked by stage 1) ──
+        } elseif (!$dryRun && !$coreDeferred) {
+            // ── sync onto an existing instance ──
             $core->assertExistingInstallDeployable($force);
         }
 
