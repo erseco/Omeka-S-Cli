@@ -139,7 +139,7 @@ class CoreInstaller
         $path = $this->command->resolveOmekaPath();
         $exitCode = $this->command->runInNewProcess(['core:status', '--is-installed']);
         if ($exitCode === 1) {
-            throw new Exception("Omeka S is not installed at {$path}. Omit '--skip core' to install it.");
+            throw new Exception("Omeka S is not installed at {$path}, or its database cannot be reached. Omit '--skip core' to install it.");
         }
         if ($exitCode !== 0) {
             throw new Exception("Could not determine whether Omeka S is installed at {$path} (exit code {$exitCode}).");
