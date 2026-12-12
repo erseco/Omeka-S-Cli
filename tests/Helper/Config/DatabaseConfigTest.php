@@ -32,6 +32,14 @@ class DatabaseConfigTest extends TestCase
         $this->assertStringContainsString('dbname=omeka_db', $config->getDsn());
     }
 
+    public function testConnectReportsAServerThatRefuses(): void
+    {
+        // port 1: refused at once, so the test pins the exception, not the timeout
+        $config = DatabaseConfig::fromValues('omeka', 'omeka', 'secret', '127.0.0.1', 1);
+        $this->expectException(\PDOException::class);
+        $config->connect();
+    }
+
     public function testABrokenDatabaseIniNamesTheFileAndTheSyntaxError(): void
     {
         $path = "{$this->dir}/config/database.ini";
@@ -39,5 +47,42 @@ class DatabaseConfigTest extends TestCase
         $this->expectException(RuntimeException::class);
         $this->expectExceptionMessage("Could not load the database configuration file '{$path}': syntax error");
         DatabaseConfig::fromOmekaPath($this->dir);
+    }
+
+    /** A '#' unquoted starts a comment in a MySQL option file; quotes and backslashes are escaped inside the quotes. */
+    public function testTheDefaultsFileQuotesEveryValue(): void
+    {
+        $config = DatabaseConfig::fromValues('omeka', 'osc', 'a#b"c\'d\\e f ', 'db', 3307);
+        $lines = $this->defaultsFileLines($config);
+        $this->assertSame(['[client]', 'user="osc"', 'password="a#b\\"c\'d\\\\e f "', 'host="db"', 'port=3307'], $lines);
+    }
+
+    public function testTheDefaultsFileIsPrivate(): void
+    {
+        $file = DatabaseConfig::fromValues('omeka', 'osc', 'secret', 'db')->writeDefaultsFile();
+        try {
+            $this->assertSame(0600, fileperms($file->path()) & 0777);
+        } finally {
+            $file->remove();
+        }
+    }
+
+    public function testASocketReplacesHostAndPort(): void
+    {
+        $config = DatabaseConfig::fromValues('omeka', 'osc', 'secret', 'db', 3306, '/run/mysqld/mysqld.sock');
+        $lines = $this->defaultsFileLines($config);
+        $this->assertContains('socket="/run/mysqld/mysqld.sock"', $lines);
+        $this->assertSame([], preg_grep('/^(host|port)=/', $lines));
+    }
+
+    /** @return string[] */
+    private function defaultsFileLines(DatabaseConfig $config): array
+    {
+        $file = $config->writeDefaultsFile();
+        try {
+            return file($file->path(), FILE_IGNORE_NEW_LINES);
+        } finally {
+            $file->remove();
+        }
     }
 }

@@ -7,6 +7,7 @@ use OSC\Helper\Config\ItemImportConfig;
 use OSC\Helper\Config\VocabularyConfig;
 use OSC\Source\Location;
 use Exception;
+use InvalidArgumentException;
 use Omeka\Module\Manager as ModuleManager;
 use OSC\Addon\AddonType;
 use OSC\Addon\InstalledAddons;
@@ -219,7 +220,7 @@ class BlueprintApplier
         }
 
         // snapshot current states once, to skip modules already in their target state (cheap re-deploys)
-        $moduleApi = new ModuleApi($this->command->getBootstrappedOmekaInstance());
+        $moduleApi = $this->newModuleApi($this->command->getBootstrappedOmekaInstance());
         foreach ($modules as $module) {
             $name = $module['name'];
             $state = $module['state'];
@@ -251,7 +252,7 @@ class BlueprintApplier
      */
     private function runModuleStep(string $command, string $id): void
     {
-        $exitCode = $this->command->runInNewProcess([$command, $id]);
+        $exitCode = $this->command->runInNewProcess([$command, $id], ['nested' => true]);
         if ($exitCode !== 0) {
             throw new Exception("'{$command} {$id}' failed (exit code {$exitCode}).");
         }
@@ -349,10 +350,7 @@ class BlueprintApplier
 
     private function applyVocabularies(array $vocabularies): void
     {
-        $cmd = $this->command->app()->commands()['vocabulary:import'] ?? null;
-        if (!$cmd instanceof AbstractCommand) {
-            throw new Exception("Required command 'vocabulary:import' is not available.");
-        }
+        $cmd = $this->requireCommand('vocabulary:import');
 
         foreach ($vocabularies as $vocabulary) {
             $label = $vocabulary['label'] ?? $vocabulary['prefix'] ?? '?';
@@ -365,7 +363,6 @@ class BlueprintApplier
             // inline and $import-referenced configs follow one code path. Its `source` was already
             // resolved by the loader against the file that declared it, so no file rules apply again.
             try {
-                $this->propagateContext($cmd);
                 $cmd->execute(VocabularyConfig::fromArray($vocabulary), $this->update);
             } catch (WarningException $e) {
                 // e.g. the vocabulary already exists and --update was not requested
@@ -381,8 +378,7 @@ class BlueprintApplier
         foreach ($templates as $template) {
             $source = $template['source'] ?? null;
             if (!$source) {
-                $this->reporter->warning("  resource template entry without 'source', skipping.");
-                continue;
+                throw new InvalidArgumentException("A resource template entry without 'source' cannot be applied.");
             }
             $label = $template['label'] ?? basename((string) $source);
             if ($this->dryRun) {
@@ -405,8 +401,7 @@ class BlueprintApplier
         foreach ($users as $user) {
             $email = $user['email'] ?? null;
             if (!$email) {
-                $this->reporter->warning("  user entry without 'email', skipping.");
-                continue;
+                throw new InvalidArgumentException("A user entry without 'email' cannot be applied.");
             }
             $name = $user['username'] ?? $user['name'] ?? $email;
             $role = $user['role'] ?? 'author';
@@ -434,8 +429,7 @@ class BlueprintApplier
         foreach ($sites as $site) {
             $title = $site['title'] ?? null;
             if (!$title) {
-                $this->reporter->warning("  site entry without 'title', skipping.");
-                continue;
+                throw new InvalidArgumentException("A site entry without 'title' cannot be applied.");
             }
             $slug = $site['slug'] ?? null;
             $label = $slug ?? $title;
@@ -476,7 +470,7 @@ class BlueprintApplier
             $site['theme'] ?? null,
             !($site['isPublic'] ?? true),
             (bool) ($site['setAsDefault'] ?? false),
-            true,
+            (bool) ($site['assignNewItems'] ?? true),
             null,
             false,
             false
@@ -495,6 +489,8 @@ class BlueprintApplier
             return;
         }
         $isPublic = (bool) ($site['isPublic'] ?? true);
+        // assignNewItems changes only when the blueprint gives it
+        $assignNewItems = isset($site['assignNewItems']) ? (bool) $site['assignNewItems'] : null;
         $this->run('site:update', fn($c) => $c->execute(
             $existingId,
             $site['title'],
@@ -504,8 +500,8 @@ class BlueprintApplier
             $isPublic,
             !$isPublic,
             (bool) ($site['setAsDefault'] ?? false),
-            false,
-            false,
+            $assignNewItems === true,
+            $assignNewItems === false,
             false,
             false
         ));
@@ -522,8 +518,7 @@ class BlueprintApplier
         foreach ($permissions as $permission) {
             $email = $permission['user'] ?? null;
             if (!$email) {
-                $this->reporter->warning("  site '{$label}': permission without 'user', skipping.");
-                continue;
+                throw new InvalidArgumentException("Site '{$label}': a permission without 'user' cannot be applied.");
             }
             // Omeka silently drops a permission without a role
             $role = $permission['role'] ?? 'viewer';
@@ -543,6 +538,12 @@ class BlueprintApplier
             }
             $this->run('site:set-permission', fn($c) => $c->execute($ref, $email, $role));
         }
+    }
+
+    /** A module API on the instance (the seam tests replace). */
+    protected function newModuleApi(OmekaInstance $instance): ModuleApi
+    {
+        return new ModuleApi($instance);
     }
 
     /** A site API on the instance (the seam tests replace). */
@@ -584,22 +585,30 @@ class BlueprintApplier
     // --- item sets and items --------------------------------------------------------------------
 
     /**
-     * The simple and the extension entries of a content phase, tagged with their notation.
+     * The shared and the extension entries of a content phase, tagged with their notation: a shared
+     * entry is 'simple' (title and fields) or 'source' (a JSON-LD file, spec v0.2.0).
      *
-     * @return array<int,array{0: string, 1: array}> [['simple'|'extension', entry], ...]
+     * @return array<int,array{0: string, 1: array}> [['simple'|'source'|'extension', entry], ...]
      */
-    private function contentEntries(array $simple, array $extension): array
+    private function contentEntries(array $shared, array $extension): array
     {
         return array_merge(
-            array_map(fn($entry) => ['simple', is_array($entry) ? $entry : []], array_values($simple)),
+            array_map(fn($entry) => self::sharedEntry(is_array($entry) ? $entry : []), array_values($shared)),
             array_map(fn($entry) => ['extension', is_array($entry) ? $entry : []], array_values($extension))
         );
     }
 
+    /** @return array{0: string, 1: array} A shared content entry tagged 'source' or 'simple'. */
+    private static function sharedEntry(array $entry): array
+    {
+        return [isset($entry['source']) ? 'source' : 'simple', $entry];
+    }
+
     /**
      * Import each entry with item:import / item-set:import (as an ItemImportConfig), so deploy and the
-     * commands share one import path. A simple entry is mapped onto portable JSON-LD first (SimpleContentMapper); an
-     * extension entry already is an import config. An item and its media are created together, all or
+     * commands share one import path. A simple entry is mapped onto portable JSON-LD first (SimpleContentMapper); a
+     * shared `source` entry is its file with its title, sites and media; an extension entry already is an
+     * import config. An item and its media are created together, all or
      * nothing; an existing item or item set is skipped with a warning (deploy goes on).
      *
      * An entry that cannot be imported (an unknown vocabulary, property, class, template or data type,
@@ -647,6 +656,15 @@ class BlueprintApplier
                     // no sites: the default site, as in the shared format (not every site that takes new items)
                     $config['sites'] = array_values(array_filter((array) ($entry['sites'] ?? []), 'is_string'));
                 }
+            } elseif ($form === 'source') {
+                $config = array_filter(['source' => $entry['source'], 'title' => $entry['title'] ?? null], fn($value) => $value !== null);
+                if ($kind === 'item') {
+                    // given sites replace the file's o:site ([] = the default site); absent, the file's stay
+                    if (isset($entry['sites'])) {
+                        $config['sites'] = array_values(array_filter((array) $entry['sites'], 'is_string'));
+                    }
+                    $config['media'] = array_map(fn(MediaConfig $m) => $m->toArray(), SimpleContentMapper::media($entry));
+                }
             } else {
                 $config = $entry;
             }
@@ -685,19 +703,22 @@ class BlueprintApplier
         $this->runCommand($this->requireCommand($name), $call, $catchWarnings);
     }
 
-    /** @throws Exception When the command is not registered */
+    /**
+     * A registered command, marked nested: its detail needs -v, so the deploy's output stays an overview.
+     *
+     * @throws Exception When the command is not registered
+     */
     private function requireCommand(string $name): AbstractCommand
     {
         $cmd = $this->command->app()->commands()[$name] ?? null;
         if (!$cmd instanceof AbstractCommand) {
             throw new Exception("Required command '{$name}' is not available.");
         }
-        return $cmd;
+        return $cmd->nested();
     }
 
     private function runCommand(AbstractCommand $cmd, callable $call, bool $catchWarnings = true): void
     {
-        $this->propagateContext($cmd);
         if (!$catchWarnings) {
             $call($cmd);
             return;
@@ -708,17 +729,6 @@ class BlueprintApplier
             // a non-fatal advisory (e.g. "already exists, use --update"): keep apply idempotent
             $this->reporter->warning($e->getMessage());
         }
-    }
-
-    /**
-     * Hand the invoking command's context to a sub-command run in-process: its verbosity, and the
-     * Omeka S base path (so the sub-command works on the same instance, whatever the working
-     * directory, instead of relying on a path resolved earlier by another command).
-     */
-    private function propagateContext(AbstractCommand $cmd): void
-    {
-        $cmd->primeValue('verbosity', $this->reporter->level());
-        $cmd->primeValue('basePath', $this->command->resolveOmekaPath());
     }
 
     /**

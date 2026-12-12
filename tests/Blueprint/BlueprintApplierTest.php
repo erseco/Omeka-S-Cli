@@ -17,6 +17,7 @@ use OSC\Helper\Config\MediaConfig;
 use OSC\Downloader\ZipDownloader;
 use OSC\Helper\Path;
 use OSC\Helper\ResourceFetcher;
+use OSC\Omeka\ModuleApi;
 use OSC\Omeka\OmekaInstance;
 use OSC\Omeka\SiteApi;
 use OSC\Resource\PortableJsonLd;
@@ -24,6 +25,7 @@ use OSC\Resource\ResourceImportException;
 use OSC\Resource\SimpleContentMapper;
 use OSC\Cli\Reporter;
 use PHPUnit\Framework\Attributes\CoversClass;
+use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\Attributes\UsesClass;
 use PHPUnit\Framework\TestCase;
 use ZipArchive;
@@ -364,6 +366,99 @@ class BlueprintApplierTest extends TestCase
         return [$notes, $warnings];
     }
 
+    /**
+     * Apply the sites for real against fake site:add / site:update commands that record their
+     * arguments, by name.
+     *
+     * @return array<int,array{0: string, 1: array}> [[command name, arguments], ...]
+     */
+    private function applySites(array $sites, SiteApi $siteApi, bool $update = false): array
+    {
+        $calls = [];
+        $fake = function (string $name) use (&$calls) {
+            return new class ($name, $calls) extends AbstractCommand {
+            public function __construct(private string $commandName, private array &$calls)
+            {
+                parent::__construct($commandName);
+            }
+
+            public function execute(mixed ...$arguments): void
+            {
+                $this->calls[] = [$this->commandName, $arguments];
+            }
+            };
+        };
+        $app = $this->createMock(\OSC\Cli\Application::class);
+        $app->method('commands')->willReturn(['site:add' => $fake('site:add'), 'site:update' => $fake('site:update')]);
+        $command = $this->createMock(AbstractCommand::class);
+        $command->method('app')->willReturn($app);
+        $command->method('getOmekaInstance')->willReturn($this->createStub(OmekaInstance::class));
+        $applier = new class ($command, $this->createStub(Reporter::class), false, $update) extends BlueprintApplier {
+            public ?SiteApi $siteApi = null;
+            protected function newSiteApi(OmekaInstance $instance): SiteApi
+            {
+                return $this->siteApi;
+            }
+        };
+        $applier->siteApi = $siteApi;
+        $applier->applyConfiguration(new Blueprint(['sites' => $sites]));
+        return $calls;
+    }
+
+    /** site:add's assignNewItems argument (the 7th) for a new site from $site. */
+    private function createdAssignNewItems(array $site): mixed
+    {
+        $calls = $this->applySites([$site], $this->createStub(SiteApi::class));
+        $this->assertSame('site:add', $calls[0][0]);
+        return $calls[0][1][6];
+    }
+
+    /** @return array<string,array{0: array, 1: string}> a config entry that cannot be applied => message */
+    public static function entriesThatCannotBeApplied(): array
+    {
+        return [
+            'template without source' => [['resourceTemplates' => [['label' => 'T']]], "resource template entry without 'source'"],
+            'user without email'      => [['users' => [['role' => 'editor']]], "user entry without 'email'"],
+            'site without title'      => [['sites' => [['slug' => 's']]], "site entry without 'title'"],
+            'permission without user' => [['sites' => [['title' => 'S', 'permissions' => [['role' => 'editor']]]]], "permission without 'user'"],
+        ];
+    }
+
+    /** Spec v0.2.0 (#25): a config entry that cannot be applied stops the deploy (the schema refuses these first). */
+    #[DataProvider('entriesThatCannotBeApplied')]
+    public function testAConfigEntryThatCannotBeAppliedStopsTheDeploy(array $blueprint, string $message): void
+    {
+        $command = $this->createMock(AbstractCommand::class);
+        $command->method('getOmekaInstance')->willThrowException(new Exception('Omeka S is not installed.'));
+
+        $this->expectException(\InvalidArgumentException::class);
+        $this->expectExceptionMessage($message);
+        (new BlueprintApplier($command, $this->createStub(Reporter::class), true))->applyConfiguration(new Blueprint($blueprint));
+    }
+
+    public function testANewSiteTakesNewItemsUnlessTheBlueprintSaysNot(): void
+    {
+        // spec v0.2.0 (#12): sites[].assignNewItems, default true
+        $this->assertTrue($this->createdAssignNewItems(['title' => 'S', 'slug' => 's']));
+        $this->assertTrue($this->createdAssignNewItems(['title' => 'S', 'slug' => 's', 'assignNewItems' => true]));
+        $this->assertFalse($this->createdAssignNewItems(['title' => 'S', 'slug' => 's', 'assignNewItems' => false]));
+    }
+
+    /** site:update's [assignNewItems, stopAssigningNewItems] arguments (the 9th and 10th) with --update. */
+    private function updatedAssignNewItems(array $site): array
+    {
+        $calls = $this->applySites([$site + ['title' => 'Site A', 'slug' => 'site-a']], $this->siteApiWithSiteA(), true);
+        $this->assertSame('site:update', $calls[0][0]);
+        return [$calls[0][1][8], $calls[0][1][9]];
+    }
+
+    public function testUpdateChangesAssignNewItemsOnlyWhenTheBlueprintGivesIt(): void
+    {
+        $this->assertSame([false, true], $this->updatedAssignNewItems(['assignNewItems' => false]));
+        $this->assertSame([true, false], $this->updatedAssignNewItems(['assignNewItems' => true]));
+        $this->assertSame([false, false], $this->updatedAssignNewItems([]));
+    }
+
     /** A site API that knows one site, 'site-a' (titled 'Site A'), with the given permissions. */
     private function siteApiWithSiteA(array $permissions = []): SiteApi
     {
@@ -558,7 +653,7 @@ class BlueprintApplierTest extends TestCase
             'item-set:import' => $this->fakeImportCommand('item-set:import', fn(array $config) => $onImport('item set', $config)),
             'item:import' => $this->fakeImportCommand('item:import', fn(array $config) => $onImport('item', $config)),
         ];
-        $app = $this->createMock(\Ahc\Cli\Application::class);
+        $app = $this->createMock(\OSC\Cli\Application::class);
         $app->method('commands')->willReturn($commands);
         $command = $this->createMock(AbstractCommand::class);
         $command->method('app')->willReturn($app);
@@ -584,20 +679,38 @@ class BlueprintApplierTest extends TestCase
         };
     }
 
-    public function testSubCommandsRunAtTheDeployVerbosity(): void
+    public function testTheCommandsTheApplierRunsAreNested(): void
     {
         $import = $this->fakeImportCommand('item:import', fn() => null);
-        $reporter = $this->createStub(Reporter::class);
-        $reporter->method('level')->willReturn(Reporter::QUIET);
-
         $this->applyContent(
             ['items' => [['title' => 'Mona Lisa']]],
             fn() => null,
             ['item:import' => $import, 'item-set:import' => $this->fakeImportCommand('item-set:import', fn() => null)],
-            $reporter
         );
+        $this->assertTrue($import->isNested());
+    }
 
-        $this->assertSame(0, $import->values()['verbosity']);
+    public function testAModuleStepRunsNestedInAChildProcess(): void
+    {
+        mkdir($this->dir . '/omeka/modules/Common', 0777, true);
+        $command = $this->createMock(AbstractCommand::class);
+        $command->method('resolveOmekaPath')->willReturn($this->dir . '/omeka');
+        $command->method('getBootstrappedOmekaInstance')->willReturn($this->createStub(OmekaInstance::class));
+        $command->expects($this->once())->method('runInNewProcess')
+            ->with(['module:install', 'Common'], ['nested' => true])
+            ->willReturn(0);
+        $moduleApi = $this->createStub(ModuleApi::class);
+        $moduleApi->method('getModule')->willReturn(null);
+
+        $applier = new class ($command, $this->createStub(Reporter::class)) extends BlueprintApplier {
+            public ?ModuleApi $moduleApi = null;
+            protected function newModuleApi(OmekaInstance $instance): ModuleApi
+            {
+                return $this->moduleApi;
+            }
+        };
+        $applier->moduleApi = $moduleApi;
+        $applier->applyModulesAndThemes(new Blueprint(['modules' => ['Common']]));
     }
 
     public function testAContentErrorStopsTheDeployByDefault(): void
@@ -627,6 +740,64 @@ class BlueprintApplierTest extends TestCase
             $applier->takeSkipped()
         );
         $this->assertSame([], $applier->takeSkipped());
+    }
+
+    public function testASharedSourceEntryIsImportedWithItsSitesAndMedia(): void
+    {
+        // spec v0.2.0 (#14): an entry with `source` is the JSON-LD file plus title, sites (items) and
+        // media (items), the media as in a simple item
+        $imported = [];
+        $this->applyContent([
+            'itemSets' => [['source' => '/bp/content/set.jsonld', 'title' => 'Photographs']],
+            'items' => [
+                ['source' => '/bp/content/a.jsonld', 'sites' => ['collections'], 'media' => [
+                    ['url' => '/bp/media/a.png', 'title' => 'Front'],
+                    ['url' => 'https://example.org/b.jpg'],
+                ]],
+                ['source' => '/bp/content/b.jsonld', 'title' => 'B'],
+                ['source' => '/bp/content/c.jsonld', 'sites' => []],
+            ],
+        ], function (string $kind, array $config) use (&$imported) {
+            $imported[] = [$kind, $config];
+        });
+
+        $this->assertSame([
+            ['item set', ['source' => '/bp/content/set.jsonld', 'title' => 'Photographs']],
+            ['item', ['source' => '/bp/content/a.jsonld', 'sites' => ['collections'], 'media' => [
+                ['ingester' => 'upload', 'source' => '/bp/media/a.png', 'title' => 'Front'],
+                ['ingester' => 'url', 'source' => 'https://example.org/b.jpg'],
+            ]]],
+            // no sites: the file's o:site stays (ItemImportConfig keeps null)
+            ['item', ['source' => '/bp/content/b.jsonld', 'title' => 'B']],
+            // an empty list: the default site
+            ['item', ['source' => '/bp/content/c.jsonld', 'sites' => []]],
+        ], $imported);
+    }
+
+    public function testASharedSourceEntryTakesOnError(): void
+    {
+        $imported = [];
+        [$applier] = $this->applyContent(
+            ['items' => [['source' => '/bp/a.jsonld', 'title' => 'A', 'onError' => 'skip'], ['source' => '/bp/b.jsonld']]],
+            $this->failingFor('A', $imported)
+        );
+
+        $this->assertSame(['item b.jsonld'], $imported);
+        $this->assertSame('A', $applier->takeSkipped()[0]['label']);
+    }
+
+    public function testDryRunNamesASharedSourceEntryByTitleElseItsFile(): void
+    {
+        $notes = [];
+        $reporter = $this->createMock(Reporter::class);
+        $reporter->method('note')->willReturnCallback(function (string $m) use (&$notes) { $notes[] = $m; });
+
+        (new BlueprintApplier($this->createMock(AbstractCommand::class), $reporter, true))->applyConfiguration(new Blueprint([
+            'itemSets' => [['source' => '/bp/content/set.jsonld', 'title' => 'Photographs']],
+            'items' => [['source' => '/bp/content/harbour.jsonld']],
+        ]));
+
+        $this->assertSame(["would import item set 'Photographs'", "would import item 'harbour.jsonld'"], $notes);
     }
 
     public function testAnExtensionEntryTakesOnErrorToo(): void

@@ -4,6 +4,7 @@ namespace OSC\Omeka;
 
 use Exception;
 use OSC\Cli\Reporter;
+use OSC\Exceptions\OmekaNeedsMigrationException;
 use OSC\Exceptions\OmekaNotInstalledException;
 use OSC\Helper\OmekaVersion;
 use OSC\Helper\Path;
@@ -14,27 +15,26 @@ use OSC\Helper\Path;
  * Built from the --base-path value (or null) and the working directory; it never bootstraps by itself.
  * It finds the Omeka S directory, reads its version from the files, and hands out the running
  * OmekaInstance on request: bootstrapped only (Omeka S may not be installed yet), or installed and
- * with administrator rights. The bootstrap happens once per process (OmekaInstanceFactory).
+ * with administrator rights. The bootstrap happens once, by its OmekaInstanceFactory. The Application
+ * holds the one of a run (Application::omekaContext()), shared by its commands and the extension loader.
  */
 class OmekaContext
 {
     private ?string $path = null;
     private ?string $version = null;
-    private \Closure $bootstrap;
 
     /**
-     * @param string|null   $basePath         The --base-path value as given (relative to $workingDirectory), or null to search
-     * @param string        $workingDirectory Where the search starts and a relative base path is resolved from
-     * @param Reporter|null $reporter         Reports the found path (debug)
-     * @param \Closure|null $bootstrap        Closure(string $path): OmekaInstance; default OmekaInstanceFactory::createInstance()
+     * @param string|null          $basePath         The --base-path value as given (relative to $workingDirectory), or null to search
+     * @param string               $workingDirectory Where the search starts and a relative base path is resolved from
+     * @param OmekaInstanceFactory $factory          Starts Omeka S, once
+     * @param Reporter|null        $reporter         Reports the found path (debug)
      */
     public function __construct(
         private ?string $basePath,
         private string $workingDirectory,
+        private OmekaInstanceFactory $factory,
         private ?Reporter $reporter = null,
-        ?\Closure $bootstrap = null,
     ) {
-        $this->bootstrap = $bootstrap ?? OmekaInstanceFactory::createInstance(...);
     }
 
     /**
@@ -115,7 +115,7 @@ class OmekaContext
     /** The running Omeka S, installed or not (for core:status, core:install, ...). */
     public function bootstrappedInstance(): OmekaInstance
     {
-        return ($this->bootstrap)($this->path());
+        return $this->factory->instanceAt($this->path());
     }
 
     /**
@@ -127,9 +127,26 @@ class OmekaContext
     public function installedInstance(): OmekaInstance
     {
         $instance = $this->bootstrappedInstance();
-        if (!$instance->getStatus()->isInstalled()) {
-            throw new OmekaNotInstalledException();
-        }
+        $instance->assertInstalled();
+        $this->elevatePrivileges($instance);
+
+        return $instance;
+    }
+
+    /**
+     * The running Omeka S, ready to work on: installed, no database migrations pending
+     * ({@see OmekaInstance::assertReady()}), with the identity of an active global administrator. What every
+     * command works on (AbstractCommand::getOmekaInstance(), extension commands); only core:migrate takes
+     * installedInstance().
+     *
+     * @throws OmekaNotInstalledException   When Omeka S is not installed
+     * @throws OmekaNeedsMigrationException When database migrations are pending
+     * @throws Exception                    When no administrator identity can be set
+     */
+    public function readyInstance(): OmekaInstance
+    {
+        $instance = $this->bootstrappedInstance();
+        $instance->assertReady();
         $this->elevatePrivileges($instance);
 
         return $instance;

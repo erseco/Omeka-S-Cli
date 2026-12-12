@@ -4,8 +4,8 @@ namespace OSC;
 
 use OSC\Cli\Application as CliApplication;
 
-// capture CWD before autoloading or bootstrap can change it
-define('OMEKA_S_CLI_CWD', getcwd());
+// the working directory, before autoloading or a bootstrap can change it
+$workingDirectory = getcwd();
 
 # read version from composer.json
 $composerFile = __DIR__ . '/../composer.json';
@@ -34,11 +34,14 @@ if (isset($GLOBALS['_composer_autoload_path'])) {
 // set error reporting
 error_reporting(E_ERROR);
 
+// Ctrl-C, kill and a closed terminal end the run with exit(): temporary files are removed
+\OSC\Cli\Interrupts::exitOnInterrupt();
+
 // load commands
 $commands = require(__DIR__ . '/../src/Commands/Index.php');
 
 // init application
-$app = new CliApplication('Omeka S Cli', OMEKA_S_CLI_VERSION);
+$app = new CliApplication('Omeka S Cli', OMEKA_S_CLI_VERSION, workingDirectory: $workingDirectory);
 $app->logo("
   ___            _            ___     ___ _ _ 
  / _ \ _ __  ___| |____ _    / __|   / __| (_)

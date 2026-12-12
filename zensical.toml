@@ -24,6 +24,7 @@ nav = [
   ] },
   { "Commands" = [
     "commands/core.md",
+    "commands/database.md",
     "commands/modules.md",
     "commands/themes.md",
     "commands/users.md",
@@ -44,6 +45,7 @@ nav = [
   { "Reference" = [
     "reference/global-options.md",
   ] },
+  { "Extension commands" = "extensions.md" },
   { "Development" = "development.md" },
 ]
 

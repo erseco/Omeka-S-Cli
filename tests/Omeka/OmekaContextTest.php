@@ -2,26 +2,32 @@
 namespace Tests\Omeka;
 
 use Exception;
-use Laminas\ServiceManager\ServiceManager;
-use Omeka\Mvc\Status;
 use OSC\Cli\Reporter;
+use OSC\Exceptions\OmekaNeedsMigrationException;
 use OSC\Exceptions\OmekaNotInstalledException;
 use OSC\Helper\OmekaVersion;
 use OSC\Helper\Path;
 use OSC\Omeka\OmekaContext;
 use OSC\Omeka\OmekaInstance;
+use OSC\Omeka\OmekaInstanceFactory;
 use PHPUnit\Framework\Attributes\CoversClass;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\Attributes\UsesClass;
 use PHPUnit\Framework\TestCase;
+use Tests\Support\FakeOmekaInstance;
+use Tests\Support\FakeOmekaInstanceFactory;
 
 #[CoversClass(OmekaContext::class)]
 #[UsesClass(OmekaVersion::class)]
 #[UsesClass(Path::class)]
 #[UsesClass(OmekaNotInstalledException::class)]
+#[UsesClass(OmekaNeedsMigrationException::class)]
+#[UsesClass(OmekaInstance::class)]
+#[UsesClass(OmekaInstanceFactory::class)]
 class OmekaContextTest extends TestCase
 {
     use FakeOmekaDir;
+    use FakeOmekaInstance;
 
     protected function tearDown(): void
     {
@@ -31,14 +37,14 @@ class OmekaContextTest extends TestCase
     public function testFindsTheInstallationFromASubdirectory(): void
     {
         $root = $this->fakeOmekaDir();
-        $context = new OmekaContext(null, $root . '/modules');
+        $context = new OmekaContext(null, $root . '/modules', new OmekaInstanceFactory());
         $this->assertSame($root, $context->findPath());
         $this->assertSame($root, $context->path());
     }
 
     public function testNothingFoundOutsideAnInstallation(): void
     {
-        $context = new OmekaContext(null, $this->emptyTempDir());
+        $context = new OmekaContext(null, $this->emptyTempDir(), new OmekaInstanceFactory());
         $this->assertNull($context->findPath());
         $this->assertFalse($context->isAvailable());
         $this->expectExceptionMessage('Could not find a valid Omeka S context.');
@@ -47,7 +53,7 @@ class OmekaContextTest extends TestCase
 
     public function testAMissingBasePathThrows(): void
     {
-        $context = new OmekaContext($this->emptyTempDir() . '/nope', '/');
+        $context = new OmekaContext($this->emptyTempDir() . '/nope', '/', new OmekaInstanceFactory());
         $this->expectExceptionMessage('The provided base path does not exist.');
         $context->findPath();
     }
@@ -55,7 +61,7 @@ class OmekaContextTest extends TestCase
     public function testABasePathThatIsNoInstallationThrows(): void
     {
         $dir = $this->emptyTempDir();
-        $context = new OmekaContext($dir, '/');
+        $context = new OmekaContext($dir, '/', new OmekaInstanceFactory());
         $this->expectExceptionMessage("The provided base path {$dir} does not contain a valid Omeka S context.");
         $context->findPath();
     }
@@ -63,7 +69,7 @@ class OmekaContextTest extends TestCase
     public function testARelativeBasePathIsResolvedFromTheWorkingDirectory(): void
     {
         $root = $this->fakeOmekaDir();
-        $context = new OmekaContext('./omeka', dirname($root));
+        $context = new OmekaContext('./omeka', dirname($root), new OmekaInstanceFactory());
         $this->assertSame($root, $context->path());
     }
 
@@ -77,14 +83,14 @@ class OmekaContextTest extends TestCase
         $root = $this->fakeOmekaDir();
         $reporter = $this->createMock(Reporter::class);
         $reporter->expects($this->once())->method('debug')->with("Omeka S found at {$root}");
-        $context = new OmekaContext(null, $root, $reporter);
+        $context = new OmekaContext(null, $root, new OmekaInstanceFactory(), $reporter);
         $context->path();
         $context->path();
     }
 
     public function testTheVersionIsReadFromTheFiles(): void
     {
-        $context = new OmekaContext(null, $this->fakeOmekaDir());
+        $context = new OmekaContext(null, $this->fakeOmekaDir(), new OmekaInstanceFactory());
         $this->assertSame('4.2.1', $context->version());
     }
 
@@ -113,10 +119,10 @@ class OmekaContextTest extends TestCase
         $root = $this->fakeOmekaDir();
         $instance = $this->createStub(OmekaInstance::class);
         $bootstrappedPath = null;
-        $context = new OmekaContext(null, $root, null, function (string $path) use ($instance, &$bootstrappedPath) {
+        $context = new OmekaContext(null, $root, new FakeOmekaInstanceFactory(function (string $path) use ($instance, &$bootstrappedPath) {
             $bootstrappedPath = $path;
             return $instance;
-        });
+        }));
         $this->assertSame($instance, $context->bootstrappedInstance());
         $this->assertSame($root, $bootstrappedPath);
     }
@@ -131,20 +137,48 @@ class OmekaContextTest extends TestCase
 
     public function testAnInstalledInstanceIsElevated(): void
     {
-        // the empty service manager has no authentication service: elevating is attempted and fails
+        // the fake service manager has no authentication service: elevating is attempted and fails
         $context = $this->contextWithStatus(true);
         $this->expectException(Exception::class);
         $this->expectExceptionMessage('Failed to elevate privileges.');
         $context->installedInstance();
     }
 
-    private function contextWithStatus(bool $isInstalled): OmekaContext
+    public function testTheReadyInstanceRefusesAnOmekaSThatIsNotInstalled(): void
     {
-        $status = $this->createStub(Status::class);
-        $status->method('isInstalled')->willReturn($isInstalled);
-        $instance = $this->createStub(OmekaInstance::class);
-        $instance->method('getStatus')->willReturn($status);
-        $instance->method('getServiceManager')->willReturn(new ServiceManager());
-        return new OmekaContext(null, $this->fakeOmekaDir(), null, fn() => $instance);
+        $context = $this->contextWithStatus(false);
+        $this->expectException(OmekaNotInstalledException::class);
+        $context->readyInstance();
+    }
+
+    public function testTheReadyInstanceRefusesPendingMigrations(): void
+    {
+        $context = $this->contextWithStatus(true, needsMigration: true);
+        $this->expectException(OmekaNeedsMigrationException::class);
+        $context->readyInstance();
+    }
+
+    public function testAReadyInstanceIsElevated(): void
+    {
+        $context = $this->contextWithStatus(true);
+        $this->expectException(Exception::class);
+        $this->expectExceptionMessage('Failed to elevate privileges.');
+        $context->readyInstance();
+    }
+
+    /** core:migrate's way in: pending migrations do not stop the installed instance (it gets as far as elevating). */
+    public function testTheInstalledInstanceIgnoresPendingMigrations(): void
+    {
+        $context = $this->contextWithStatus(true, needsMigration: true);
+        $this->expectException(Exception::class);
+        $this->expectExceptionMessage('Failed to elevate privileges.');
+        $context->installedInstance();
+    }
+
+    private function contextWithStatus(bool $isInstalled, bool $needsMigration = false): OmekaContext
+    {
+        $root = $this->fakeOmekaDir();
+        $instance = $this->fakeOmekaInstance($root, isInstalled: $isInstalled, needsVersionUpdate: $needsMigration, needsMigration: $needsMigration);
+        return new OmekaContext(null, $root, new FakeOmekaInstanceFactory(fn() => $instance));
     }
 }

@@ -14,6 +14,10 @@ options and examples, and `--version` prints the version of `omeka-s-cli`:
 --8<-- "docs/examples/usage.sh:help"
 ```
 
+The options every command accepts (`--base-path`, `--quiet`, `-v`, `--offline`, ...) are listed under
+*Global options* in the help. They may come before or after the command name: `omeka-s-cli -q
+module:list` is the same as `omeka-s-cli module:list -q`.
+
 Command names have the form `<domain>:<action>`: `module:download`, `user:add`, `config:set`. The
 domains are `core`, `module`, `theme`, `user`, `site`, `config`, `vocabulary`, `custom-vocabulary`,
 `resource-template`, `dummy` and `blueprint`, each with its own page in this documentation; `self-update`
@@ -49,19 +53,36 @@ context.* A `--base-path` that does not exist or is not an installation is alway
 that need the database also fail with *Omeka S is not installed.* until
 [`core:install`](commands/core.md#install-omeka-s) has run.
 
-## Run as the web server user
+## Run as the right user
 
-`omeka-s-cli` reads and writes the Omeka S directory with the rights of the user that runs it. Modules
-and themes it downloads, and files it creates (for example the media of
-[dummy items](commands/dummy-data.md)), belong to that user. If you run it as `root` while the web
-server runs as `www-data`, the web server may not be able to update or remove those files later.
+`omeka-s-cli` reads and writes with the rights of the user that runs it: the files it creates belong
+to that user. Run each command as the user that should own what it writes:
 
-Run it as the user that owns the Omeka S files, usually the web server user: prefix the command with
-`sudo -u www-data`, or switch to that user first. If files were created by the wrong user, give them
-back to the owner of the installation with `chown -R`.
+- Modules and themes, and the files Omeka S itself writes, such as media in `files/` (for example
+  the media of [dummy items](commands/dummy-data.md)): the web server user. If they belong to
+  another user, `root` for example, the web server may not be able to update or remove them later.
+- The Omeka S code (`core:download`, `core:update`): the web server user, or another user, such as
+  the one that deploys the server, as long as the web server user can read the code and write to
+  `files/`.
+- Commands that write nothing in the installation, such as `module:search`: any user.
 
-The user also needs to read `config/database.ini`, and to write to its cache directory (see
-[below](#cache)).
+When in doubt, use the web server user. Omeka S writes its media to `files/`, so the owner of that
+directory usually is the web server user. Run this in the Omeka S directory:
+
+```bash
+--8<-- "docs/examples/usage.sh:owner"
+```
+
+```text
+drwxr-xr-x 5 www-data www-data 4096 Dec 10 10:12 files
+```
+
+Prefix the commands with `sudo -u <user>`, or switch to that user first. If `sudo` cannot find
+`omeka-s-cli`, give its full path, for example `sudo -u www-data /usr/local/bin/omeka-s-cli`. If files
+were created by the wrong user, give them back to their owner with `chown -R`.
+
+Every user also needs to write to its cache directory (see [below](#cache)), and the commands that use
+the database need to read `config/database.ini`.
 
 ## Choose how much is printed
 
@@ -72,9 +93,11 @@ Every message has a level, and a command prints the messages up to its verbosity
 | 0 | quiet | errors only |
 | 1 | outcomes | also warnings and results, such as *Module 'Common' v3.4.93 installed.* |
 | 2 | detail | also details: the selected version, download URLs, ... (the default) |
-| 3 | debug | also debug messages, such as where the installation was found |
+| 3 | verbose | also the detail of the steps a command runs for you, such as the versions `blueprint:deploy` selects |
+| 4 | debug | also debug messages, such as where the installation was found |
 
-`-v` (`--verbose`) raises the level by one, so it shows the debug messages:
+`-v` (`--verbose`) raises the level by one, to verbose; `-vv` raises it by two, so it shows the debug
+messages:
 
 ```bash
 --8<-- "docs/examples/usage.sh:verbose"
@@ -85,7 +108,8 @@ Omeka S found at /var/www/omeka-s
 4.2.1
 ```
 
-`--verbosity <level>` sets the level directly; `--quiet` (`-q`) is level 0. Errors are always
+`--verbosity <level>` sets the level directly, and `-v` raises it from there; `--quiet` (`-q`) is
+level 0, whatever else is given. Errors are always
 printed, even with `--quiet`: the error that stops a command, and the error messages a command prints
 along the way (for example a module that could not be installed during `module:install --all`):
 
@@ -268,7 +292,7 @@ User not found: nobody@example.org
 #1 ...
 ```
 
-Combine it with `-v` to also see the debug messages that lead up to the error.
+Combine it with `-vv` to also see the debug messages that lead up to the error.
 
 ## Cache
 
@@ -322,7 +346,7 @@ In offline mode:
 - `blueprint:deploy`, `blueprint:download` and `blueprint:bundle` validate against the schema shipped
   with `omeka-s-cli`. They fail on a module or theme entry without a `source` that must be
   downloaded (`blueprint:deploy` skips add-ons already on disk), and on a blueprint without
-  `preferredVersions.omeka` (or `x-omeka-s-cli.install.source`) when the core must be downloaded. A
+  `preferredVersions.omeka` (or `install.source`) when the core must be downloaded. A
   bundle made with `blueprint:bundle` has neither problem.
 - Offline mode covers only the module and theme repositories and the Omeka version API. Sources you name yourself
   (release ZIPs, git repositories, vocabularies, media) are still fetched, `vocabulary:search` and

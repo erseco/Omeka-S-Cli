@@ -239,6 +239,12 @@ run              "clear core backups of earlier runs"                   bash -c 
 run              "make .htaccess read-only (the reported failure)"   chmod 0444 /var/www/omeka-s/.htaccess
 assert_success   "core:update to 4.2.1 replaces a read-only .htaccess"  $CLI core:update 4.2.1 --backup
 assert_output_is "core:version after update" "4.2.1"                  $CLI core:version
+# the database is behind the new code until core:migrate (#240)
+assert_output_contains "core:status is 'needs_migration'" "needs_migration"   $CLI core:status
+assert_output_is "core:version --installed is still the previous version" "4.1.1"  $CLI core:version --installed
+assert_output_contains "module:list is refused while migrations are pending" "core:migrate"  $CLI module:list
+assert_fail      "user:list is refused while migrations are pending"   $CLI user:list
+assert_fail      "vocabulary:list is refused while migrations are pending (#242)"  $CLI vocabulary:list
 assert_success   "the backup holds the old core" \
     bash -c "ls ~/.omeka-s-cli/backups/core/4.1.1/*/application/Module.php"
 assert_success   "no staging directory is left behind" \
@@ -258,9 +264,11 @@ run              "make the core backup directory writable again"         bash -c
 assert_success   "the next core:update --quiet reports the leftover (exit 0)" \
     bash -c "out=\$($CLI core:update 4.2.1 --force --quiet 2>&1) && echo \"\$out\" | grep -q 'was left at'"
 run              "remove the leftover staging directories"               bash -c "rm -rf /var/www/omeka-s/.omeka-s-cli-update-* /var/www/.omeka-s-cli-update-*"
-assert_success   "core:update --quiet prints nothing when all goes well" \
-    bash -c "set -o pipefail; bytes=\$($CLI core:update 4.2.1 --force --quiet 2>&1 | wc -c) && test \"\$bytes\" -eq 0"
-assert_output_contains "core:status is 'needs_migration'" "needs_migration"   $CLI core:status
+assert_success   "core:update --migrate --quiet prints nothing when all goes well" \
+    bash -c "set -o pipefail; bytes=\$($CLI core:update 4.2.1 --force --migrate --quiet 2>&1 | wc -c) && test \"\$bytes\" -eq 0"
+assert_success   "core:update --migrate leaves Omeka S ready"           $CLI core:status --is-ready
+assert_output_is "core:migrate records the installed version (#241)" "4.2.1"  $CLI core:version --installed
+assert_success   "module:list works again"                              $CLI module:list
 assert_success "core:migrate --quiet prints nothing" \
     bash -c "set -o pipefail; bytes=\$($CLI core:migrate --quiet 2>&1 | wc -c) && test \"\$bytes\" -eq 0"
 assert_success "core:download --quiet prints nothing" \
@@ -274,6 +282,87 @@ cd /var/www/omeka-s/application/src || exit
 assert_output_is "core:version from cwd /var/www/omeka-s/application/src" "4.2.1" $CLI core:version
 
 cd /var/www/omeka-s
+
+# ── extension commands ───────────────────────────────────────────────────────
+
+section "Extensions"
+EXT_FIXTURES=/app/omeka-s-cli/tests/fixtures/modules
+EXT_MODULES="/var/www/omeka-s/modules/CliTestModule /var/www/omeka-s/modules/CliTestFuture"
+run "remove the test modules of an earlier run" \
+    bash -c "$CLI module:delete CliTestModule --force; $CLI module:delete CliTestFuture --force; rm -rf $EXT_MODULES"
+run "copy the test modules into modules/"   cp -r $EXT_FIXTURES/CliTestModule $EXT_FIXTURES/CliTestFuture /var/www/omeka-s/modules/
+run "install CliTestModule"                 $CLI module:install CliTestModule
+run "install CliTestFuture"                 $CLI module:install CliTestFuture
+
+assert_output_contains "the command list shows an extension command" "cli-test:hello"   $CLI
+assert_output_contains "an extension command has its own --help" "<name>"               $CLI cli-test:hello --help
+assert_success "an extension command's data on stdout is pure JSON" \
+    bash -c "$CLI cli-test:hello Ada --json 2>/dev/null | jq -e '.[0].name == \"Ada\"'"
+assert_output_contains "its info() goes to stderr at the default verbosity" "Greeting Ada" \
+    bash -c "$CLI cli-test:hello Ada --json 2>&1 >/dev/null"
+assert_output_contains "a missing class is left out with a warning on stderr" \
+    "Module CliTestModule: CliTestModule.Cli.Missing is left out: the class does not exist" \
+    bash -c "$CLI cli-test:hello Ada --json 2>&1 >/dev/null"
+assert_output_contains "a command with a built-in prefix is left out with a warning" \
+    "is left out: its prefix 'module:' belongs to omeka-s-cli's own commands" \
+    bash -c "$CLI cli-test:hello Ada --json 2>&1 >/dev/null"
+assert_success "-q leaves stderr empty" \
+    bash -c "test -z \"\$($CLI cli-test:hello Ada -q 2>&1 >/dev/null)\""
+assert_output_contains "-vv shows its debug()" "Counting items" \
+    bash -c "$CLI cli-test:hello Ada -vv 2>&1 >/dev/null"
+assert_success "its debug() is hidden at the default verbosity" \
+    bash -c "! $CLI cli-test:hello Ada 2>&1 >/dev/null | grep -q 'Counting items'"
+assert_success "--offline reaches the command" \
+    bash -c "$CLI cli-test:hello Ada --offline --json 2>/dev/null | jq -e '.[0].offline == true'"
+assert_success "without --offline the command is online" \
+    bash -c "$CLI cli-test:hello Ada --json 2>/dev/null | jq -e '.[0].offline == false'"
+assert_success "its exit code is passed through" \
+    bash -c "$CLI cli-test:fail; test \$? -eq 3"
+assert_success "-b after the name, from /tmp" \
+    bash -c "cd /tmp && $CLI cli-test:hello Ada -b /var/www/omeka-s --json 2>/dev/null | jq -e '.[0].name == \"Ada\"'"
+assert_success "--base-path= after the name, from /tmp" \
+    bash -c "cd /tmp && $CLI cli-test:hello Ada --base-path=/var/www/omeka-s --json 2>/dev/null | jq -e '.[0].name == \"Ada\"'"
+assert_success "-b before the name, from /tmp" \
+    bash -c "cd /tmp && $CLI -b /var/www/omeka-s cli-test:hello Ada --json 2>/dev/null | jq -e '.[0].name == \"Ada\"'"
+assert_fail "a command whose module needs a future extension API is not found"   $CLI cli-future:run
+assert_success "and the not-found message says why" \
+    bash -c "$CLI cli-future:run 2>&1 | grep -qE 'cli-future:run is provided by module CliTestFuture, but is left out: it needs extension API \\^99; this omeka-s-cli provides [0-9]+\\.[0-9]+\\.[0-9]+'"
+
+assert_fail "--skip-extensions: an extension command is not found"   $CLI cli-test:hello Ada --skip-extensions
+assert_output_contains "--skip-extensions: the not-found message says why" "Extension commands are off" \
+    $CLI cli-test:hello Ada --skip-extensions
+assert_output_contains "OMEKA_S_CLI_SKIP_EXTENSIONS=1: the not-found message says why" "Extension commands are off" \
+    env OMEKA_S_CLI_SKIP_EXTENSIONS=1 $CLI cli-test:hello Ada
+assert_success "--skip-extensions: a typo of a built-in gets no note about extension commands" \
+    bash -c "! $CLI lst --skip-extensions 2>&1 | grep -q 'Extension commands'"
+assert_success "--skip-extensions: the command list lacks extension commands" \
+    bash -c "out=\$($CLI --skip-extensions 2>/dev/null) && echo \"\$out\" | grep -q module:list && ! echo \"\$out\" | grep -q cli-test:hello"
+
+# an unreachable database must not hold the command list for pdo_mysql's 30 s: omeka-s-cli caps the
+# connect timeout at 5 s (OmekaInstanceFactory::CONNECT_TIMEOUT); 15 s leaves room to start Omeka S
+run "back up database.ini"   cp /var/www/omeka-s/config/database.ini /tmp/osc-extensions-database.ini
+run "point database.ini at an unreachable host" \
+    sed -i 's/^host *=.*/host = "10.255.255.1"/' /var/www/omeka-s/config/database.ini
+assert_success "unreachable database: the command list shows the built-ins, in time, without Omeka's error page" \
+    bash -c "out=\$(timeout 15 $CLI 2>/dev/null) && echo \"\$out\" | grep -q module:list && ! echo \"\$out\" | grep -qi '<html'"
+assert_output_contains "unreachable database: an extension command says why it is missing" \
+    "Extension commands could not be loaded" \
+    timeout 15 $CLI cli-test:hello Ada
+assert_success "unreachable database: --debug shows where loading failed" \
+    bash -c "timeout 15 $CLI cli-test:hello Ada --debug 2>&1 | grep -q '^#0 '"
+run "restore database.ini"   cp /tmp/osc-extensions-database.ini /var/www/omeka-s/config/database.ini
+
+assert_success "outside an Omeka S the command list shows the built-ins only" \
+    bash -c "out=\$(cd /tmp && $CLI 2>/dev/null) && echo \"\$out\" | grep -q module:list && ! echo \"\$out\" | grep -q cli-test:hello"
+
+run "disable CliTestModule"   $CLI module:disable CliTestModule
+assert_fail "a disabled module's command is not found"   $CLI cli-test:hello Ada
+run "enable CliTestModule"    $CLI module:enable CliTestModule
+assert_success "enabled again, its command runs"   $CLI cli-test:hello Ada
+
+# the Modules section starts from the modules it installs itself
+run "remove the test modules" \
+    bash -c "$CLI module:delete CliTestModule --force; $CLI module:delete CliTestFuture --force; rm -rf $EXT_MODULES /tmp/osc-extensions-database.ini"
 
 # ── modules ──────────────────────────────────────────────────────────────────
 
@@ -1147,6 +1236,138 @@ assert_fail            "config:export with an invalid --scope fails" $CLI config
 
 run                    "clean up config test dir"                  rm -rf "$CFG"
 
+# ── database ─────────────────────────────────────────────────────────────────
+
+section "Database"
+
+DB_DIR=/tmp/osc-db-tests
+ROOT_SQL="mysql -u root -proot -h db -N"
+OMEKA_SQL="mysql -u omeka -pomeka -h db -N"
+run "clean the dump dir"                                            bash -c "rm -rf $DB_DIR && mkdir $DB_DIR"
+run "add a job row and a session row"                               bash -c "$ROOT_SQL omeka -e \"INSERT INTO job (class, started) VALUES ('OscIntegrationJob', NOW()); REPLACE INTO session (id, data, modified) VALUES ('osc-integration', 'x', 0)\""
+
+SQL_ITEM=/app/omeka-s-cli/tests/fixtures/items/item-sql-title.jsonld
+SQL_ITEM_TITLE="$CLI item:export \$($CLI item:list -p dcterms:identifier=osc-db-sql-title --json | jq '.[0].id') | jq -r '.\"dcterms:title\"[0].\"@value\"'"
+run "import an item whose title looks like SQL"                     $CLI item:import "$SQL_ITEM"
+run "keep its title"                                                bash -c "$SQL_ITEM_TITLE > $DB_DIR/title.before"
+assert_success         "its title has a line that starts like USE"  grep -q '^USE x;$' "$DB_DIR/title.before"
+
+# export
+assert_success         "db:export writes a dump file"               $CLI db:export "$DB_DIR/a.sql"
+assert_output_is       "the dump file is private (600)"             "600"  stat -c %a "$DB_DIR/a.sql"
+assert_fail            "the dump names no database"                 grep -qE '^(USE |CREATE DATABASE)' "$DB_DIR/a.sql"
+assert_success         "the dump has the job rows"                  grep -q 'INSERT INTO `job`' "$DB_DIR/a.sql"
+assert_fail            "the dump leaves out the session rows"       grep -q 'INSERT INTO `session`' "$DB_DIR/a.sql"
+assert_success         "a .gz name gives a gzip dump"               bash -c "$CLI db:export $DB_DIR/a.sql.gz && gzip -t $DB_DIR/a.sql.gz"
+assert_output_contains "db:export - writes the dump to stdout"      "dump"  bash -c "$CLI db:export - 2>/dev/null | head -n 3"
+assert_output_contains "a second export to the same file is refused" "already exists"  $CLI db:export "$DB_DIR/a.sql"
+assert_success         "--force overwrites it"                      $CLI db:export "$DB_DIR/a.sql" --force
+assert_output_contains "a file inside the Omeka S folder is refused" "inside the Omeka S folder" \
+    bash -c "cd /var/www/omeka-s && $CLI db:export ./x.sql"
+assert_fail            "and nothing was written there"              test -e /var/www/omeka-s/x.sql
+assert_output_contains "--exclude-data with an unknown table is refused" "Unknown table(s) in --exclude-data: nope"  $CLI db:export "$DB_DIR/b.sql" --exclude-data nope
+assert_fail            "and left no file"                           test -e "$DB_DIR/b.sql"
+assert_success         "--exclude-data job leaves out the job rows" \
+    bash -c "$CLI db:export $DB_DIR/c.sql --exclude-data job && grep -q 'CREATE TABLE \`job\`' $DB_DIR/c.sql && ! grep -q 'INSERT INTO \`job\`' $DB_DIR/c.sql"
+
+# import: the same instance
+ITEM_COUNT="SELECT COUNT(*) FROM item"
+TABLE_EXISTS="SELECT COUNT(*) FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME ="
+ITEMS_BEFORE=$($ROOT_SQL omeka -e "$ITEM_COUNT" 2>/dev/null || true)
+run "add a table after the export"                                  $ROOT_SQL omeka -e 'CREATE TABLE osc_leftover (id int)'
+assert_success         "db:import --force restores the export"     $CLI db:import --force "$DB_DIR/a.sql.gz"
+assert_output_is       "the items are the same"                     "$ITEMS_BEFORE"  $ROOT_SQL omeka -e "$ITEM_COUNT"
+assert_output_is       "a table added after the export is gone"     "0"  $ROOT_SQL omeka -e "$TABLE_EXISTS 'osc_leftover'"
+assert_success         "a title that looks like SQL is unchanged"   bash -c "$SQL_ITEM_TITLE | cmp - $DB_DIR/title.before"
+run "add a marker table"                                            $ROOT_SQL omeka -e 'CREATE TABLE osc_marker (id int)'
+run "cut the gzip dump short"                                       bash -c "head -c 2000 $DB_DIR/a.sql.gz > $DB_DIR/cut.sql.gz"
+assert_output_contains "a truncated dump is refused"                "not a complete gzip file"  $CLI db:import --force "$DB_DIR/cut.sql.gz"
+assert_output_is       "a truncated dump leaves the database alone" "1"  $ROOT_SQL omeka -e "$TABLE_EXISTS 'osc_marker'"
+run "drop the marker table"                                         $ROOT_SQL omeka -e 'DROP TABLE osc_marker'
+assert_output_contains "without a terminal db:import needs --force" "confirm with --force"  bash -c "$CLI db:import $DB_DIR/a.sql.gz < /dev/null"
+
+assert_success         "db:export - | db:import - --force"          bash -c "set -o pipefail; $CLI db:export - | $CLI db:import - --force"
+assert_output_is       "the items are still the same"               "$ITEMS_BEFORE"  $ROOT_SQL omeka -e "$ITEM_COUNT"
+assert_output_contains "db:import - without --force is refused"     "needs --force"  bash -c "echo x | $CLI db:import -"
+assert_success         "db:export --gzip - | db:import - --force"   bash -c "set -o pipefail; $CLI db:export --gzip - | $CLI db:import - --force"
+assert_output_contains "a --gzip pipe cut short is refused"         "not a complete gzip file"  bash -c "$CLI db:export --gzip - 2>/dev/null | head -c 3000 | $CLI db:import - --force"
+assert_output_contains "db:export - to a full disk fails"           "Could not write the dump"  bash -c "$CLI db:export - > /dev/full"
+run "append a second gzip member that adds a table"                 bash -c "cp $DB_DIR/a.sql.gz $DB_DIR/members.sql.gz && echo 'CREATE TABLE osc_member2 (id int);' | gzip >> $DB_DIR/members.sql.gz"
+assert_success         "db:import --force a two-member gzip"        $CLI db:import --force "$DB_DIR/members.sql.gz"
+assert_output_is       "the second member was read"                 "1"  $ROOT_SQL omeka -e "$TABLE_EXISTS 'osc_member2'"
+run "write a ~/.my.cnf that points at another server"               bash -c "mkdir -p $DB_DIR/home && printf '[client]\nhost=nowhere.invalid\nuser=nobody\npassword=wrong\n' > $DB_DIR/home/.my.cnf"
+assert_success         "a ~/.my.cnf does not override database.ini" bash -c "HOME=$DB_DIR/home $CLI db:export $DB_DIR/mycnf.sql && HOME=$DB_DIR/home $CLI db:import --force $DB_DIR/mycnf.sql"
+
+# import: another database name (dev to production), a second instance on the same code
+T=/tmp/osc-db-target
+run "create database omeka_dbtarget"                                $ROOT_SQL -e "DROP DATABASE IF EXISTS omeka_dbtarget; CREATE DATABASE omeka_dbtarget; GRANT ALL ON omeka_dbtarget.* TO 'omeka'@'%'"
+run "lay out the second instance"                                   bash -c "rm -rf $T && mkdir -p $T/config && for e in /var/www/omeka-s/* /var/www/omeka-s/.[!.]*; do [ -e \"\$e\" ] && [ \"\$(basename \"\$e\")\" != config ] && ln -s \"\$e\" $T/; done; for f in /var/www/omeka-s/config/*; do [ \"\$(basename \"\$f\")\" != database.ini ] && cp -r \"\$f\" $T/config/; done; true"
+assert_success         "config:create-db-ini for the second instance" $CLI --base-path "$T" config:create-db-ini -H db -d omeka_dbtarget -u omeka -p omeka
+assert_success         "db:import into a database of another name"  $CLI --base-path "$T" db:import --force "$DB_DIR/a.sql.gz"
+assert_output_is       "it holds the same items"                    "$ITEMS_BEFORE"  $ROOT_SQL omeka_dbtarget -e "$ITEM_COUNT"
+assert_output_is       "and omeka is unchanged"                     "$ITEMS_BEFORE"  $ROOT_SQL omeka -e "$ITEM_COUNT"
+
+# import: an administrator's dump (mysqldump --databases, a view defined by root)
+run "add a view as root"                                            $ROOT_SQL omeka -e 'CREATE VIEW osc_view AS SELECT id FROM item'
+run "an administrator dumps omeka"                                  bash -c "mysqldump -u root -proot -h db --databases omeka > $DB_DIR/admin.sql"
+assert_success         "an administrator's dump loads"              $CLI --base-path "$T" db:import --force "$DB_DIR/admin.sql"
+assert_output_is       "with its view"                              "1"  $ROOT_SQL omeka_dbtarget -e "$TABLE_EXISTS 'osc_view'"
+assert_output_is       "whose DEFINER is the importing user"        "omeka@%"  $ROOT_SQL -e "SELECT DEFINER FROM information_schema.VIEWS WHERE TABLE_SCHEMA = 'omeka_dbtarget' AND TABLE_NAME = 'osc_view'"
+assert_output_is       "and which the Omeka S user can read"        "$ITEMS_BEFORE"  $OMEKA_SQL omeka_dbtarget -e 'SELECT COUNT(*) FROM osc_view'
+assert_output_is       "and omeka is unchanged"                     "$ITEMS_BEFORE"  $ROOT_SQL omeka -e "$ITEM_COUNT"
+run "drop the view in omeka"                                        $ROOT_SQL omeka -e 'DROP VIEW osc_view'
+run "an administrator dumps two databases"                          bash -c "mysqldump -u root -proot -h db --databases omeka omeka_dbtarget > $DB_DIR/two.sql"
+assert_output_contains "a dump of several databases is refused"    "holds several databases"  $CLI --base-path "$T" db:import --force "$DB_DIR/two.sql"
+assert_output_is       "and omeka_dbtarget is unchanged"            "1"  $ROOT_SQL omeka_dbtarget -e "$TABLE_EXISTS 'osc_view'"
+
+# import: the database needs a module that is not in modules/
+run "add a module row to omeka_dbtarget"                            $ROOT_SQL omeka_dbtarget -e "INSERT INTO module (id, is_active, version) VALUES ('NoSuchModule', 1, '1.0.0')"
+assert_success         "db:export of the second instance"           $CLI --base-path "$T" db:export "$DB_DIR/target.sql"
+assert_output_contains "a module missing from modules/ is reported" "Module NoSuchModule 1.0.0 is in the database but not in modules/"  $CLI --base-path "$T" db:import --force "$DB_DIR/target.sql"
+
+# a password with # (and a quote and a backslash)
+HASH_PASSWORD='p#ss"w\rd'
+if [[ $SECTION_SKIP -eq 0 ]]; then
+    cat > "$DB_DIR/hash-user.sql" <<'SQL'
+DROP USER IF EXISTS 'osc_hash'@'%';
+CREATE USER 'osc_hash'@'%' IDENTIFIED BY 'p#ss"w\\rd';
+GRANT ALL ON omeka_dbtarget.* TO 'osc_hash'@'%';
+SQL
+fi
+run "create user osc_hash"                                          bash -c "$ROOT_SQL < $DB_DIR/hash-user.sql"
+assert_success         "config:create-db-ini with that password"    $CLI --base-path "$T" config:create-db-ini -H db -d omeka_dbtarget -u osc_hash -p "$HASH_PASSWORD"
+assert_success         "a password with # works for db:export"      $CLI --base-path "$T" db:export "$DB_DIR/hash.sql"
+assert_success         "and for db:import"                          $CLI --base-path "$T" db:import --force "$DB_DIR/hash.sql"
+
+# an interrupted run leaves no temporary file (the credentials file holds the password) and no client
+if [[ $SECTION_SKIP -eq 0 ]]; then
+    printf 'CREATE TABLE osc_slow (id int);\nSELECT SLEEP(8);\n' > "$DB_DIR/slow.sql"
+    mkdir -p "$DB_DIR/tmp"
+fi
+assert_output_is       "Ctrl-C during the load exits with 130"      "130"  bash -c "TMPDIR=$DB_DIR/tmp $CLI --base-path $T db:import --force $DB_DIR/slow.sql >/dev/null 2>&1 & pid=\$!; sleep 3; kill -INT \$pid; wait \$pid; echo \$?"
+assert_output_is       "and leaves no credentials file"             ""  ls -A "$DB_DIR/tmp"
+assert_fail            "and no client running"                      pgrep -f -- "--defaults-file=$DB_DIR/tmp"
+assert_output_is       "kill while reading standard input exits with 143" "143"  bash -c "(cat $DB_DIR/slow.sql; sleep 5) | TMPDIR=$DB_DIR/tmp $CLI --base-path $T db:import - --force >/dev/null 2>&1 & pid=\$!; sleep 2; kill -TERM \$pid; wait \$pid; echo \$?"
+assert_output_is       "and leaves no copy of standard input"       ""  ls -A "$DB_DIR/tmp"
+
+# the check after the load opens its own connection: the import's first one may be closed by then (wait_timeout)
+if [[ $SECTION_SKIP -eq 0 ]]; then
+    cat > "$DB_DIR/close-idle.sh" <<'SH'
+# close the idle connections to omeka_dbtarget, as the server does after wait_timeout
+mysql -u root -proot -h db -N -e "SELECT ID FROM information_schema.PROCESSLIST WHERE DB = 'omeka_dbtarget' AND COMMAND = 'Sleep'" \
+    | xargs -r -I{} mysql -u root -proot -h db -e 'KILL CONNECTION {}'
+SH
+fi
+assert_success         "an import whose first connection closed during the load succeeds" \
+    bash -c "$CLI --base-path $T db:import --force $DB_DIR/slow.sql & pid=\$!; sleep 3; bash $DB_DIR/close-idle.sh; wait \$pid"
+
+# clean up: omeka as it was before the section
+run "restore omeka from the first export"                           $CLI db:import --force "$DB_DIR/a.sql.gz"
+run "remove the item whose title looks like SQL"                    bash -c "$CLI item:delete \$($CLI item:list -p dcterms:identifier=osc-db-sql-title --json | jq '.[0].id')"
+run "remove the test rows"                                          bash -c "$ROOT_SQL omeka -e \"DELETE FROM job WHERE class = 'OscIntegrationJob'; DELETE FROM session WHERE id = 'osc-integration'\""
+run "drop omeka_dbtarget and osc_hash"                              $ROOT_SQL -e "DROP DATABASE IF EXISTS omeka_dbtarget; DROP USER IF EXISTS 'osc_hash'@'%'"
+run "remove the second instance and the dumps"                      rm -rf "$T" "$DB_DIR"
+
 # ── dummy data ───────────────────────────────────────────────────────────────
 
 section "Dummy data"
@@ -1196,6 +1417,23 @@ assert_output_is "an entry's sites (by title) replace its file's sites" "bp-arch
 assert_output_contains "a second deploy skips what exists"               "already exists"   $CLI blueprint:deploy $CONTENT_BP --skip core --force
 assert_output_is "a second deploy adds no items"                           "$CONTENT_ITEMS"   bash -c "$CLI item:list --limit 1000 --json | jq 'length'"
 assert_success "--skip items skips the items phase"                        bash -c "$CLI blueprint:deploy $CONTENT_BP --skip core,items --force 2>&1 | grep -q 'Items.*skipped (--skip)'"
+# the shared format's source entries (spec v0.2.0): a portable JSON-LD file with title, sites and media
+SOURCES_BP=/app/omeka-s-cli/examples/blueprint/content-sources.blueprint.jsonc
+assert_success "blueprint:validate accepts shared source entries"           $CLI blueprint:validate $SOURCES_BP
+assert_success "blueprint:deploy imports shared source entries"             $CLI blueprint:deploy $SOURCES_BP --skip core --force
+assert_success "the source item set and both items are there" \
+    bash -c "set -o pipefail; $CLI item:list --limit 1000 --json | jq -e '[.[] | select((.title == \"BP Harbour\" and .media == 1 and .itemSets == 1) or (.title == \"BP Street\" and .itemSets == 1))] | length == 2'"
+assert_output_is "a shared source item gets its sites" "bp-harbour-site" \
+    bash -c "echo \"select group_concat(s.slug) from item_site i join site s on s.id = i.site_id join resource r on r.id = i.item_id where r.title = 'BP Harbour'\" | mysql --raw -u root -proot -h db -N omeka"
+SOURCES_ITEMS=""
+if [[ $SECTION_SKIP -eq 0 ]]; then SOURCES_ITEMS=$($CLI item:list --limit 1000 --json 2>/dev/null | jq 'length'); fi
+assert_output_contains "a second deploy skips the source entries"           "already exists"   $CLI blueprint:deploy $SOURCES_BP --skip core --force
+assert_output_is "a second deploy adds no source items"                     "$SOURCES_ITEMS"   bash -c "$CLI item:list --limit 1000 --json | jq 'length'"
+run            "remove a sources bundle left by an earlier run"             rm -rf /tmp/bp-sources-bundle
+assert_success "blueprint:bundle bundles shared source entries"             $CLI blueprint:bundle $SOURCES_BP /tmp/bp-sources-bundle
+assert_success "the sources bundle holds the files and is self-contained" \
+    bash -c "test -f /tmp/bp-sources-bundle/items/bp-harbour.jsonld && test -f /tmp/bp-sources-bundle/item-sets/bp-photographs.jsonld && test -f /tmp/bp-sources-bundle/media/pixel.png && $CLI blueprint:validate /tmp/bp-sources-bundle/blueprint.json --self-contained"
+run            "remove the sources bundle"                                  rm -rf /tmp/bp-sources-bundle
 # onError: skip leaves a failing entry out, the deploy goes on and succeeds; without it the deploy stops
 SKIP_BP=/app/omeka-s-cli/examples/blueprint/content-skip.blueprint.jsonc
 assert_output_contains "blueprint:validate warns about an undeclared item set" "item set 'BP Nowhere' is not declared"   $CLI blueprint:validate $SKIP_BP
@@ -1341,11 +1579,32 @@ assert_output_is "the permission went to the matched site" "viewer"        bash 
 assert_output_is "the site with that id kept its role" "admin"             bash -c "$CLI site:list-permissions bp-site-a --json | jq -r '.[] | select(.email==\"bp-site-editor@example.com\") | .role'"
 run            "delete the colliding site"                                 bash -c "$CLI site:list --json | jq -r '.[] | select(.title==\"Blueprint Collide\") | .id' | xargs -r -n1 $CLI site:delete"
 
+# sites[].assignNewItems (spec v0.2.0): on create, with --update when given, and in the export
+if [[ $SECTION_SKIP -eq 0 ]]; then
+    mkdir -p /tmp/bp-assign
+    printf '{ "sites": [ { "title": "BP No New Items", "slug": "bp-no-new-items", "assignNewItems": false } ] }' > /tmp/bp-assign/off.blueprint.json
+    printf '{ "sites": [ { "title": "BP No New Items", "slug": "bp-no-new-items" } ] }' > /tmp/bp-assign/unset.blueprint.json
+    printf '{ "sites": [ { "title": "BP No New Items", "slug": "bp-no-new-items", "assignNewItems": true } ] }' > /tmp/bp-assign/on.blueprint.json
+fi
+run            "delete an assignNewItems site left by an earlier run"        $CLI site:delete bp-no-new-items --ignore-not-found
+ASSIGN_SQL="echo \"select assign_new_items from site where slug = 'bp-no-new-items'\" | mysql --raw -u root -proot -h db -N omeka"
+assert_success "blueprint:deploy creates a site with assignNewItems: false"  $CLI blueprint:deploy /tmp/bp-assign/off.blueprint.json --skip core --force
+assert_output_is "the new site takes no new items" "0"                       bash -c "$ASSIGN_SQL"
+assert_output_contains "the export writes assignNewItems: false" '"assignNewItems": false' \
+    bash -c "$CLI blueprint:export | grep -v '^//' | jq '.sites[] | select(.slug == \"bp-no-new-items\")'"
+assert_success "blueprint:deploy --update without the key"                   $CLI blueprint:deploy /tmp/bp-assign/unset.blueprint.json --skip core --force --update
+assert_output_is "without the key the site is left as it is" "0"             bash -c "$ASSIGN_SQL"
+assert_success "blueprint:deploy --update with assignNewItems: true"         $CLI blueprint:deploy /tmp/bp-assign/on.blueprint.json --skip core --force --update
+assert_output_is "--update starts assigning new items" "1"                   bash -c "$ASSIGN_SQL"
+run            "delete the assignNewItems site"                              bash -c "$CLI site:delete bp-no-new-items && rm -rf /tmp/bp-assign"
+
 # export the live instance and check the result round-trips through validate
 assert_success "blueprint:export writes a blueprint"                        bash -c "$CLI blueprint:export /tmp/exported.blueprint.jsonc"
 run    "make a read-only directory"  bash -c "rm -rf /tmp/osc-readonly && mkdir /tmp/osc-readonly && chmod 0555 /tmp/osc-readonly"
 assert_output_contains "blueprint:export to an unwritable file names the reason" "Permission denied"  $CLI blueprint:export /tmp/osc-readonly/x.jsonc
 assert_success "the exported blueprint validates"                          $CLI blueprint:validate /tmp/exported.blueprint.jsonc
+assert_output_contains "a vocabulary without a known source is listed in the header, to complete" '//   {"prefix":' \
+    $CLI blueprint:export
 assert_output_contains "the export captures an installed module" "Common"   $CLI blueprint:export
 assert_output_contains "the export captures a site" '"slug": "bp-site-a"'  $CLI blueprint:export
 # site permissions (and the users they name) are exported only with --include site-permissions
@@ -1401,6 +1660,11 @@ assert_output_contains "blueprint:bundle refuses a git source" "can't be bundled
 assert_success "a refused git bundle leaves no directory behind"           test ! -e /tmp/bp-bundle-git
 assert_success "blueprint:bundle writes a bundle"                          $CLI blueprint:bundle "$BUNDLE_SRC/site.blueprint.json" "$BUNDLE"
 assert_success "the bundle holds the core release"                         test -f "$BUNDLE/core/omeka-s-$OMEKA_VERSION.zip"
+assert_success "the bundle names the core in install.source"                jq -e ".install.source == \"./core/omeka-s-$OMEKA_VERSION.zip\" and (.\"x-omeka-s-cli\".install.source == null)" "$BUNDLE/blueprint.json"
+run            "write a blueprint with the deprecated core source key"      bash -c "jq '.\"x-omeka-s-cli\" = {install: {source: .install.source}} | del(.install.source) | if .install == {} then del(.install) else . end' $BUNDLE/blueprint.json > $BUNDLE/deprecated.blueprint.json"
+assert_output_contains "the deprecated core source key still works, with a warning" "x-omeka-s-cli.install.source is deprecated: use install.source." \
+    $CLI blueprint:validate "$BUNDLE/deprecated.blueprint.json" --self-contained
+run            "remove the deprecated-key blueprint"                        rm -f "$BUNDLE/deprecated.blueprint.json"
 assert_output_is "the ZIP module became a local zip" "true"                bash -c "jq -r '.modules[1].source | startswith(\"./modules/CustomVocab-\")' $BUNDLE/blueprint.json"
 assert_success "the bundled module ZIP is the release, unchanged" \
     bash -c "curl -fsSL -o /tmp/bp-customvocab.zip $CUSTOMVOCAB_ZIP && cmp /tmp/bp-customvocab.zip $BUNDLE/modules/CustomVocab-2.1.0.zip; rc=\$?; rm -f /tmp/bp-customvocab.zip; exit \$rc"
